@@ -64,7 +64,31 @@ say "restoring from $SRC"
 ls -lh "$SRC" | tail -n +2 | awk '{print "  "$9"  "$5}'
 
 restore_postgres() {
-  [ -f "$SRC/postgres.dump" ] || { warn "no postgres.dump in this backup"; return; }
+  # Newer backups: one postgres-<db>.dump per database (+ pgcontainer-<name>.sql.gz).
+  local f db
+  local found=0
+  for f in "$SRC"/postgres-*.dump; do
+    [ -f "$f" ] || continue
+    found=1
+    db=$(basename "$f" .dump); db=${db#postgres-}
+    confirm "PostgreSQL database $db" || continue
+    say "restoring PostgreSQL database $db"
+    runuser -u postgres -- pg_restore --clean --if-exists --no-owner --dbname "$db" < "$f" \
+      || warn "pg_restore $db finished with errors (often harmless: objects that did not exist)"
+  done
+  for f in "$SRC"/pgcontainer-*.sql.gz; do
+    [ -f "$f" ] || continue
+    found=1
+    local c; c=$(basename "$f" .sql.gz); c=${c#pgcontainer-}
+    docker ps --format '{{.Names}}' | grep -qx "$c" || { warn "container $c is not running; skipped $f"; continue; }
+    confirm "PostgreSQL in container $c" || continue
+    say "restoring PostgreSQL container $c"
+    gunzip -c "$f" | docker exec -i "$c" sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d postgres' >/dev/null \
+      || warn "psql restore into $c reported errors"
+  done
+  [ $found -eq 1 ] && return
+
+  [ -f "$SRC/postgres.dump" ] || { warn "no postgres dump in this backup"; return; }
   command -v pg_restore >/dev/null || fail "pg_restore missing (apt install postgresql-client)"
   local url="${BACKUP_DATABASE_URL:-}"
   if [ -z "$url" ] && [ -f "$STACK_ROOT/Reactive-Resume/.env" ]; then
@@ -95,7 +119,20 @@ restore_mongo() {
 }
 
 restore_minio() {
-  [ -f "$SRC/minio.tar.gz" ] || { warn "no minio archive in this backup"; return; }
+  # Newer backups mirror MinIO to <FILES_PATH>/minio instead of a tarball in the dated folder.
+  if [ ! -f "$SRC/minio.tar.gz" ]; then
+    local dir="${MINIO_DATA_DIR:-/mnt/HC_Volume_103347833/minio-data}"
+    local files="${FILES_PATH:-ajiriwa-files}"
+    command -v rclone >/dev/null || fail "rclone is not installed"
+    warn "MinIO comes from the mirror $GDRIVE_REMOTE:$files/minio (latest state, not $STAMP)."
+    warn "Older copies of changed/deleted files: $GDRIVE_REMOTE:$files/changed/<stamp>/minio"
+    warn "Stop MinIO first (cd /root/tools/minio && docker compose stop), start it after."
+    confirm "MinIO object store at $dir" || return
+    say "copying the MinIO mirror back into $dir"
+    rclone copy "$GDRIVE_REMOTE:$files/minio" "$dir" --transfers 4 --stats-one-line --stats 60s \
+      || warn "rclone copy reported errors"
+    return
+  fi
   local dir="${MINIO_DATA_DIR:-}"
   if [ -z "$dir" ]; then
     for c in /mnt/HC_Volume_103347833/minio /data/minio /var/lib/minio /data; do

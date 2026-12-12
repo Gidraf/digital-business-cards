@@ -8,7 +8,11 @@
 #   ./backup.sh --prune-clickhouse   # after a successful ClickHouse upload,
 #                                    # drop the old traces to reclaim disk
 #
-# Components: postgres  mongo  minio  clickhouse
+# Components: postgres  mongo  minio  clickhouse  volumes
+#   postgres = every database on the VM (postgres-<db>.dump) + Postgres containers (pgcontainer-<name>.sql.gz)
+#   minio / volumes = mirrored with rclone sync to gdrive:$FILES_PATH/<name> (only changes upload;
+#   replaced/deleted files kept KEEP_CHANGED_DAYS in $FILES_PATH/changed/<stamp>/)
+#   Databases + mongo + clickhouse go to the dated folder gdrive:$GDRIVE_PATH/<stamp>/ (KEEP_REMOTE_DAYS).
 #
 # Why not email the archives themselves: Gmail rejects attachments over 25MB,
 # and these run to gigabytes. Everything goes to Google Drive through rclone;
@@ -32,6 +36,13 @@ GDRIVE_PATH="${GDRIVE_PATH:-ajiriwa-backups}"
 WORK_DIR="${WORK_DIR:-/mnt/HC_Volume_103347833/backup-staging}"
 [ -d "$(dirname "$WORK_DIR")" ] || WORK_DIR="${TMPDIR:-/tmp}/backup-staging"
 KEEP_REMOTE_DAYS="${KEEP_REMOTE_DAYS:-60}"
+# Files (MinIO objects, docker volumes) are MIRRORED, not archived: only what changed uploads.
+# Mirrors live outside GDRIVE_PATH so the dated-backup retention never touches them.
+FILES_PATH="${FILES_PATH:-ajiriwa-files}"
+KEEP_CHANGED_DAYS="${KEEP_CHANGED_DAYS:-30}"    # replaced/deleted files stay this long in <files>/changed/
+MINIO_DATA_DIR="${MINIO_DATA_DIR:-/mnt/HC_Volume_103347833/minio-data}"
+# Docker volumes to mirror (space separated). cbc-api_poster_data = CBC social poster state.
+BACKUP_VOLUMES="${BACKUP_VOLUMES:-cbc-api_poster_data}"
 
 STAMP="$(date +%Y-%m-%d_%H%M)"
 DEST="$WORK_DIR/$STAMP"
@@ -44,11 +55,11 @@ for a in "$@"; do
   case "$a" in
     --no-upload)        UPLOAD=0 ;;
     --prune-clickhouse) PRUNE_CLICKHOUSE=1 ;;
-    postgres|mongo|minio|clickhouse) COMPONENTS+=("$a") ;;
+    postgres|mongo|minio|clickhouse|volumes) COMPONENTS+=("$a") ;;
     *) echo "unknown argument: $a" >&2; exit 2 ;;
   esac
 done
-[ ${#COMPONENTS[@]} -eq 0 ] && COMPONENTS=(postgres mongo minio clickhouse)
+[ ${#COMPONENTS[@]} -eq 0 ] && COMPONENTS=(postgres mongo minio clickhouse volumes)
 
 say()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m!!  %s\033[0m\n' "$*" >&2; }
@@ -77,26 +88,57 @@ finish_artifact() {
   say "$name -> $(basename "$path") ($size)"
 }
 
-# ── Postgres (runs on the VM, not in a container) ────────────────────────────
+# ── Postgres: EVERY database on the VM + Postgres containers (CBC's Langfuse) ─────────────────
+# One file per database: postgres-<db>.dump (pg_dump -Fc, restore one with pg_restore).
+# Done as the postgres OS user (cron runs as root), so no password is needed or stored.
+# Without that user (dev machine) it falls back to the old single dump from Reactive-Resume's URL.
 backup_postgres() {
   command -v pg_dump >/dev/null || { warn "pg_dump missing (apt install postgresql-client)"; record postgres FAILED - -; FAILURES=$((FAILURES+1)); return; }
 
-  # Reuse the app's own connection string; host.docker.internal is a
-  # container-only name, so rewrite it for this host.
-  local url="${BACKUP_DATABASE_URL:-}"
-  if [ -z "$url" ] && [ -f "$STACK_ROOT/Reactive-Resume/.env" ]; then
-    url=$(grep -E '^[[:space:]]*(export[[:space:]]+)?DATABASE_URL=' "$STACK_ROOT/Reactive-Resume/.env" \
-          | tail -1 | sed -E 's/^[[:space:]]*(export[[:space:]]+)?DATABASE_URL=//; s/^["'"'"']//; s/["'"'"']$//')
+  local dbs=""
+  if id postgres >/dev/null 2>&1; then
+    dbs=$(runuser -u postgres -- psql -Atc "SELECT datname FROM pg_database WHERE NOT datistemplate ORDER BY 1" 2>/dev/null)
   fi
-  [ -n "$url" ] || { warn "no DATABASE_URL found"; record postgres FAILED - -; FAILURES=$((FAILURES+1)); return; }
-  url="${url//host.docker.internal/127.0.0.1}"
 
-  say "dumping PostgreSQL"
-  # -Fc is compressed and restores selectively with pg_restore.
-  pg_dump -Fc "$url" > "$DEST/postgres.dump" 2>"$DEST/postgres.err" \
-    || warn "pg_dump reported: $(tail -2 "$DEST/postgres.err" | tr '\n' ' ')"
-  rm -f "$DEST/postgres.err"
-  finish_artifact postgres "$DEST/postgres.dump"
+  if [ -n "$dbs" ]; then
+    local db
+    for db in $dbs; do
+      say "dumping PostgreSQL database $db"
+      runuser -u postgres -- pg_dump -Fc "$db" > "$DEST/postgres-$db.dump" 2>"$DEST/pg.err" \
+        || warn "pg_dump $db reported: $(tail -2 "$DEST/pg.err" | tr '\n' ' ')"
+      rm -f "$DEST/pg.err"
+      finish_artifact "pg:$db" "$DEST/postgres-$db.dump"
+    done
+  else
+    # Reuse the app's own connection string; host.docker.internal is a
+    # container-only name, so rewrite it for this host.
+    local url="${BACKUP_DATABASE_URL:-}"
+    if [ -z "$url" ] && [ -f "$STACK_ROOT/Reactive-Resume/.env" ]; then
+      url=$(grep -E '^[[:space:]]*(export[[:space:]]+)?DATABASE_URL=' "$STACK_ROOT/Reactive-Resume/.env" \
+            | tail -1 | sed -E 's/^[[:space:]]*(export[[:space:]]+)?DATABASE_URL=//; s/^["'"'"']//; s/["'"'"']$//')
+    fi
+    [ -n "$url" ] || { warn "no DATABASE_URL found"; record postgres FAILED - -; FAILURES=$((FAILURES+1)); return; }
+    url="${url//host.docker.internal/127.0.0.1}"
+    say "dumping PostgreSQL"
+    pg_dump -Fc "$url" > "$DEST/postgres.dump" 2>"$DEST/postgres.err" \
+      || warn "pg_dump reported: $(tail -2 "$DEST/postgres.err" | tr '\n' ' ')"
+    rm -f "$DEST/postgres.err"
+    finish_artifact postgres "$DEST/postgres.dump"
+  fi
+
+  # Postgres running inside containers (e.g. cbc-api-langfuse-db-1): pg_dumpall with the
+  # container's own POSTGRES_USER, so no credentials are written here.
+  local c
+  for c in $(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null | awk '$2 ~ /^postgres/ {print $1}'); do
+    say "dumping PostgreSQL container $c"
+    docker exec "$c" sh -c 'pg_dumpall -U "${POSTGRES_USER:-postgres}"' 2>"$DEST/pg.err" \
+      | gzip > "$DEST/pgcontainer-$c.sql.gz" \
+      || warn "pg_dumpall $c reported: $(tail -2 "$DEST/pg.err" | tr '\n' ' ')"
+    rm -f "$DEST/pg.err"
+    # an empty gzip is ~20 bytes: treat under 1 KB as nothing produced
+    [ "$(stat -c %s "$DEST/pgcontainer-$c.sql.gz" 2>/dev/null || echo 0)" -gt 1024 ] || : > "$DEST/pgcontainer-$c.sql.gz"
+    finish_artifact "pg:$c" "$DEST/pgcontainer-$c.sql.gz"
+  done
 }
 
 # ── MongoDB (CVPAP container) ────────────────────────────────────────────────
@@ -117,19 +159,52 @@ backup_mongo() {
   finish_artifact mongo "$DEST/mongo.archive.gz"
 }
 
-# ── MinIO object storage ─────────────────────────────────────────────────────
-backup_minio() {
-  local dir="${MINIO_DATA_DIR:-}"
-  if [ -z "$dir" ]; then
-    for candidate in /mnt/HC_Volume_103347833/minio /data/minio /var/lib/minio /data; do
-      [ -d "$candidate" ] && { dir="$candidate"; break; }
-    done
+# ── Files: MinIO objects + docker volumes, mirrored to Drive ─────────────────────────────────────
+# A tarball of 25+ GB every night would fill the staging disk and re-upload everything. Instead
+# `rclone sync` keeps <FILES_PATH>/<name> on Drive identical to the folder, uploading only what
+# changed; anything it would overwrite or delete is moved to <FILES_PATH>/changed/<stamp>/<name>
+# first and kept KEEP_CHANGED_DAYS. MinIO's own on-disk format is mirrored as is (with
+# .minio.sys), so a restore = stop MinIO, copy the folder back, start MinIO (see restore.sh).
+mirror_dir() {   # name, local dir
+  local name=$1 dir=$2
+  [ -d "$dir" ] || { warn "$name: $dir not found"; record "$name" SKIPPED - -; return; }
+  local size; size=$(du -sh "$dir" 2>/dev/null | cut -f1)
+  if [ "$UPLOAD" -ne 1 ]; then
+    record "$name" "DRY" "$size" "(mirror skipped: --no-upload)"; return
   fi
-  [ -n "$dir" ] && [ -d "$dir" ] || { warn "MinIO data dir not found (set MINIO_DATA_DIR)"; record minio SKIPPED - -; return; }
+  command -v rclone >/dev/null && rclone listremotes 2>/dev/null | grep -q "^$GDRIVE_REMOTE:" \
+    || { warn "$name: rclone remote '$GDRIVE_REMOTE' missing"; record "$name" FAILED "$size" -; FAILURES=$((FAILURES+1)); return; }
+  say "mirroring $name ($size) to $GDRIVE_REMOTE:$FILES_PATH/$name"
+  local log="$WORK_DIR/mirror-$name.log"
+  if rclone sync "$dir" "$GDRIVE_REMOTE:$FILES_PATH/$name" \
+       --backup-dir "$GDRIVE_REMOTE:$FILES_PATH/changed/$STAMP/$name" \
+       --transfers 4 --checkers 8 --fast-list --stats-one-line --stats 60s \
+       --log-file "$log" --log-level NOTICE; then
+    record "$name" "OK" "$size" "mirror"
+  else
+    warn "$name: rclone sync failed, see $log"
+    record "$name" "FAILED" "$size" "see $log"
+    FAILURES=$((FAILURES+1))
+  fi
+}
 
-  say "archiving MinIO objects from $dir"
-  tar -czf "$DEST/minio.tar.gz" -C "$(dirname "$dir")" "$(basename "$dir")" 2>/dev/null
-  finish_artifact minio "$DEST/minio.tar.gz"
+backup_minio() {
+  mirror_dir minio "$MINIO_DATA_DIR"
+}
+
+backup_volumes() {
+  local v mp
+  for v in $BACKUP_VOLUMES; do
+    mp=$(docker volume inspect -f '{{.Mountpoint}}' "$v" 2>/dev/null || true)
+    [ -n "$mp" ] || { warn "docker volume $v not found"; record "vol:$v" SKIPPED - -; continue; }
+    mirror_dir "vol-$v" "$mp"
+  done
+}
+
+prune_changed() {
+  [ "$UPLOAD" -eq 1 ] || return 0
+  rclone delete "$GDRIVE_REMOTE:$FILES_PATH/changed" --min-age "${KEEP_CHANGED_DAYS}d" 2>/dev/null || true
+  rclone rmdirs "$GDRIVE_REMOTE:$FILES_PATH/changed" --leave-root 2>/dev/null || true
 }
 
 # ── ClickHouse (Langfuse traces) ─────────────────────────────────────────────
@@ -185,21 +260,33 @@ send_receipt() {
     grep -E "^[[:space:]]*(export[[:space:]]+)?$1=" "$env_file" 2>/dev/null \
       | tail -1 | sed -E "s/^[[:space:]]*(export[[:space:]]+)?$1=//; s/^[\"']//; s/[\"']$//"
   }
+  # Values like ADMIN_EMAIL=gidraf@${DOMAIN} are filled in by docker compose, not by grep:
+  # expand ${VAR} and $VAR from the same .env (one level deep is all the file uses).
+  envexp() {
+    local v; v="$(envget "$1")"
+    local ref val n=0
+    while [ $n -lt 5 ] && [[ "$v" =~ \$\{?([A-Za-z_][A-Za-z0-9_]*)\}? ]]; do
+      n=$((n+1))
+      ref="${BASH_REMATCH[0]}"; val="$(envget "${BASH_REMATCH[1]}")"
+      v="${v//"$ref"/$val}"
+    done
+    printf '%s' "$v"
+  }
 
-  local smtp_user="${ADMIN_EMAIL:-$(envget ADMIN_EMAIL)}"
-  local smtp_pass="${ADMIN_EMAIL_PASSWORD:-$(envget ADMIN_EMAIL_PASSWORD)}"
-  [ -n "$smtp_user" ] || smtp_user="$(envget MAIL_USERNAME)"
+  local smtp_user="${ADMIN_EMAIL:-$(envexp ADMIN_EMAIL)}"
+  local smtp_pass="${ADMIN_EMAIL_PASSWORD:-$(envget ADMIN_EMAIL_PASSWORD)}"   # a password may contain $: never expand it
+  [ -n "$smtp_user" ] || smtp_user="$(envexp MAIL_USERNAME)"
 
   # Host: MAIL_SERVER, then SMTP_SERVER, then mail.$DOMAIN — CVPAP's own order.
-  local smtp_host="${MAIL_SERVER:-$(envget MAIL_SERVER)}"
-  [ -n "$smtp_host" ] || smtp_host="$(envget SMTP_SERVER)"
+  local smtp_host="${MAIL_SERVER:-$(envexp MAIL_SERVER)}"
+  [ -n "$smtp_host" ] || smtp_host="$(envexp SMTP_SERVER)"
   if [ -z "$smtp_host" ]; then
-    local domain; domain="$(envget DOMAIN)"
+    local domain; domain="$(envexp DOMAIN)"
     [ -n "$domain" ] && smtp_host="mail.$domain"
   fi
 
-  local smtp_port="${MAIL_PORT:-$(envget MAIL_PORT)}"
-  [ -n "$smtp_port" ] || smtp_port="$(envget SMTP_PORT)"
+  local smtp_port="${MAIL_PORT:-$(envexp MAIL_PORT)}"
+  [ -n "$smtp_port" ] || smtp_port="$(envexp SMTP_PORT)"
   [ -n "$smtp_port" ] || smtp_port=587
   local use_ssl; use_ssl="$(envget MAIL_USE_SSL)"
 
@@ -219,6 +306,7 @@ send_receipt() {
 Component   Status   Size     SHA256 (first 16)
 $rows
 Location: $where
+Files (MinIO, volumes) mirror: $GDRIVE_REMOTE:$FILES_PATH (changed/deleted kept ${KEEP_CHANGED_DAYS} days in changed/)
 Staging disk: $disk
 
 Restore with:  ./deploy/restore.sh $STAMP
@@ -309,11 +397,13 @@ for comp in "${COMPONENTS[@]}"; do
     postgres)   backup_postgres ;;
     mongo)      backup_mongo ;;
     minio)      backup_minio ;;
+    volumes)    backup_volumes ;;
     clickhouse) backup_clickhouse ;;
   esac
 done
 
 upload; uploaded=$?
+prune_changed
 send_receipt "$uploaded"
 prune_clickhouse "$uploaded"
 
