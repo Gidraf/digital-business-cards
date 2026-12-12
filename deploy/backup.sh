@@ -64,6 +64,15 @@ done
 say()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m!!  %s\033[0m\n' "$*" >&2; }
 
+mkdir -p "$WORK_DIR"
+# One run at a time: the first MinIO mirror (120k files) can take longer than a day, and two
+# rclone syncs to the same Drive folder would fight. A run that finds the lock taken exits.
+exec 9>"$WORK_DIR/.backup.lock"
+if ! flock -n 9; then
+  warn "another backup run is still going (lock $WORK_DIR/.backup.lock); this one exits"
+  exit 0
+fi
+
 mkdir -p "$DEST"
 
 # Collected for the receipt: "name|status|size|sha256"
@@ -178,7 +187,8 @@ mirror_dir() {   # name, local dir
   local log="$WORK_DIR/mirror-$name.log"
   if rclone sync "$dir" "$GDRIVE_REMOTE:$FILES_PATH/$name" \
        --backup-dir "$GDRIVE_REMOTE:$FILES_PATH/changed/$STAMP/$name" \
-       --transfers 4 --checkers 8 --fast-list --stats-one-line --stats 60s \
+       --exclude ".minio.sys/tmp/**" --exclude ".minio.sys/multipart/**" \
+       --transfers 8 --checkers 16 --fast-list --stats-one-line --stats 60s \
        --log-file "$log" --log-level NOTICE; then
     record "$name" "OK" "$size" "mirror"
   else
